@@ -3,12 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from .concatenator import VideoConcatenator
-from .downloader import SegmentDownloader
+from .downloader import DownloadJob, SegmentDownloader
 from .playlist import Playlist
 from .scraper import VidkingScraper
 
 VIDKING_EMBED_URL = "https://www.vidking.net/embed/tv/{series_id}/{season}/{episode}"
 OUTPUT_ROOT = Path("output")
+
+DEFAULT_MAX_CONCURRENT_EPISODES = 4
+DEFAULT_MAX_CONCURRENT_SEGMENTS = 16
 
 
 class VidkingPipeline:
@@ -18,74 +21,114 @@ class VidkingPipeline:
         series_dir = OUTPUT_ROOT / str(series_id)
         episode_name = f"S{season}E{episode}"
 
+        self.name = f"{series_id} {episode_name}"
         self.segments_dir = series_dir / episode_name
         self.playlist_path = self.segments_dir / "playlist.m3u8"
         self.output_path = series_dir / f"{episode_name}.mp4"
         self.max_attempts = max_attempts
 
-    def download(self) -> bool:
-        self.segments_dir.mkdir(parents=True, exist_ok=True)
-
-        with VidkingScraper() as scraper:
-            result = scraper.fetch_playlist(self.video_url)
-            playlist = Playlist(result.playlist_text, result.playlist_url)
-            playlist.save(self.playlist_path)
-
-            downloader = SegmentDownloader(
-                scraper.request_context, result.headers, self.segments_dir, max_retries=self.max_attempts
-            )
-            success = self._download_then_retry(downloader, playlist)
-
-        if success:
-            self._concat(playlist)
-        return success
+    # single-episode convenience wrapper around download_episodes
+    async def download(self) -> bool:
+        results = await download_episodes(
+            [self],
+            max_concurrent_episodes=1,
+            max_concurrent_segments=DEFAULT_MAX_CONCURRENT_SEGMENTS,
+            max_attempts=self.max_attempts,
+        )
+        return results[self]
 
     # redownloads any segments missing from a previous run, and concats on success
-    def retry(self) -> bool:
+    async def retry(self) -> bool:
         if not self.playlist_path.exists():
             raise FileNotFoundError(f"No playlist found at {self.playlist_path}; run download.py first.")
 
         raw_text = self.playlist_path.read_text(encoding="utf-8")
         playlist = Playlist(raw_text, self.video_url)
 
-        if not SegmentDownloader.missing(playlist.segments, self.segments_dir):
+        downloader = SegmentDownloader(max_retries=self.max_attempts)
+        missing = downloader.missing(playlist.segments, self.segments_dir)
+        if not missing:
             print("[+] All segments already present, nothing to retry.")
             self._concat(playlist)
             return True
 
-        with VidkingScraper() as scraper:
-            result = scraper.fetch_playlist(self.video_url)
-            playlist = Playlist(raw_text, result.playlist_url)
+        async with VidkingScraper() as scraper:
+            results = await scraper.fetch_playlists([self.video_url], max_concurrent=1)
+        result = results[0]
+        if result is None:
+            return False
 
-            downloader = SegmentDownloader(
-                scraper.request_context, result.headers, self.segments_dir, max_retries=self.max_attempts
-            )
-            missing = SegmentDownloader.missing(playlist.segments, self.segments_dir)
-            downloader.retry_missing(missing)
-            success = not SegmentDownloader.missing(playlist.segments, self.segments_dir)
+        # reuse the original segment urls (still valid), just refresh the request headers
+        playlist = Playlist(raw_text, result.playlist_url)
+        missing = downloader.missing(playlist.segments, self.segments_dir)
+        jobs = [DownloadJob(segment, result.headers, self.segments_dir) for segment in missing]
+        failed = downloader.download_all(jobs, max_workers=DEFAULT_MAX_CONCURRENT_SEGMENTS)
+        success = not failed
 
         if success:
             self._concat(playlist)
         return success
 
-    # silently download everything once, then retry whatever's still missing, one segment at a time
-    def _download_then_retry(self, downloader: SegmentDownloader, playlist: Playlist) -> bool:
-        missing = SegmentDownloader.missing(playlist.segments, self.segments_dir)
-        downloader.download(missing)
-
-        missing = SegmentDownloader.missing(playlist.segments, self.segments_dir)
-        if missing:
-            print(f"[*] Retrying {len(missing)} segment(s) individually...")
-            downloader.retry_missing(missing)
-
-        remaining = SegmentDownloader.missing(playlist.segments, self.segments_dir)
-        if remaining:
-            print(f"[!] {len(remaining)} segment(s) still missing after retries")
-
-        return not remaining
-
     def _concat(self, playlist: Playlist) -> None:
-        print("[*] Concatenating segments...")
+        print(f"[*] Concatenating segments for {self.name}...")
         concatenator = VideoConcatenator(self.segments_dir, self.output_path)
         concatenator.concat(playlist)
         print(f"[+] Wrote {self.output_path}")
+
+
+# scrape playlists, download segments, and concat, for many episodes concurrently:
+#   1. scrape every episode's playlist + headers concurrently (bounded by max_concurrent_episodes)
+#   2. flatten every episode's missing segments into one worklist, download concurrently
+#      (bounded by max_concurrent_segments) against a single shared pool
+#   3. concat each episode that ended up with every segment present
+#
+# a failure for one episode (scrape, download, or concat) is caught and reported for that
+# episode alone; it does not abort the rest of the batch. Returns per-pipeline success.
+async def download_episodes(
+    pipelines: list[VidkingPipeline],
+    max_concurrent_episodes: int = DEFAULT_MAX_CONCURRENT_EPISODES,
+    max_concurrent_segments: int = DEFAULT_MAX_CONCURRENT_SEGMENTS,
+    max_attempts: int = 5,
+) -> dict[VidkingPipeline, bool]:
+    success = {pipeline: True for pipeline in pipelines}
+    for pipeline in pipelines:
+        pipeline.segments_dir.mkdir(parents=True, exist_ok=True)
+
+    async with VidkingScraper() as scraper:
+        results = await scraper.fetch_playlists([p.video_url for p in pipelines], max_concurrent_episodes)
+
+    playlists: dict[VidkingPipeline, Playlist] = {}
+    headers_by_pipeline: dict[VidkingPipeline, dict] = {}
+    for pipeline, result in zip(pipelines, results):
+        if result is None:
+            print(f"[!] {pipeline.name}: failed to scrape playlist")
+            success[pipeline] = False
+            continue
+        playlist = Playlist(result.playlist_text, result.playlist_url)
+        playlist.save(pipeline.playlist_path)
+        playlists[pipeline] = playlist
+        headers_by_pipeline[pipeline] = result.headers
+
+    downloader = SegmentDownloader(max_retries=max_attempts)
+    jobs = [
+        DownloadJob(segment, headers_by_pipeline[pipeline], pipeline.segments_dir)
+        for pipeline, playlist in playlists.items()
+        for segment in downloader.missing(playlist.segments, pipeline.segments_dir)
+    ]
+    if jobs:
+        print(f"[*] Downloading {len(jobs)} segment(s) across {len(playlists)} episode(s)...")
+        dir_to_pipeline = {pipeline.segments_dir: pipeline for pipeline in playlists}
+        failed_jobs = downloader.download_all(jobs, max_concurrent_segments)
+        for job in failed_jobs:
+            success[dir_to_pipeline[job.output_dir]] = False
+
+    for pipeline, playlist in playlists.items():
+        if not success[pipeline]:
+            continue
+        try:
+            pipeline._concat(playlist)
+        except RuntimeError as e:
+            print(f"[!] {pipeline.name}: {e}")
+            success[pipeline] = False
+
+    return success

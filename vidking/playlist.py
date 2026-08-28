@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +9,23 @@ from urllib.parse import urljoin
 # matches the URI attribute on tag lines that reference a fetchable resource,
 # e.g. #EXT-X-MAP:URI="init.mp4" or #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
 URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
+
+# most filesystems cap a single path component at 255 bytes; stay well under that
+MAX_FILENAME_BYTES = 200
+
+
+# some CDNs put a long opaque token as the final path component instead of a short
+# name, which blows past the filesystem's filename length limit. Fall back to a
+# short, deterministic hash of the full url (so the same url always maps to the
+# same local file) whenever the url's own name isn't safely usable as one.
+def _local_filename(url: str) -> str:
+    raw_name = Path(url.split("?", 1)[0]).name
+    if raw_name and len(raw_name.encode()) <= MAX_FILENAME_BYTES:
+        return raw_name
+
+    suffix = Path(raw_name).suffix
+    digest = hashlib.sha1(url.encode()).hexdigest()
+    return f"{digest}{suffix}" if len(suffix) <= 10 else digest
 
 
 @dataclass(frozen=True)
@@ -30,7 +48,7 @@ class Playlist:
 
         def add(uri: str) -> None:
             url = urljoin(base_url, uri)
-            filename = Path(url.split("?", 1)[0]).name
+            filename = _local_filename(url)
             if filename in seen_filenames:
                 return
             seen_filenames.add(filename)
@@ -59,7 +77,7 @@ class Playlist:
     def write_local(self, segments_dir: Path, path: Path) -> Path:
         def local_filename(uri: str) -> str:
             url = urljoin(self.base_url, uri)
-            filename = Path(url.split("?", 1)[0]).name
+            filename = _local_filename(url)
             local_file = segments_dir / filename
             if not local_file.exists():
                 raise FileNotFoundError(f"Missing segment: {local_file}")

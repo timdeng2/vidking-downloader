@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 from .playlist import Playlist
 
@@ -27,34 +28,47 @@ class VidkingScraper:
         self._browser = None
         self._context = None
 
-    def __enter__(self) -> "VidkingScraper":
-        self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(headless=self._headless)
-        self._context = self._browser.new_context()
+    async def __aenter__(self) -> "VidkingScraper":
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.chromium.launch(headless=self._headless)
+        self._context = await self._browser.new_context()
         return self
 
-    def __exit__(self, *_exc_info) -> None:
-        self._browser.close()
-        self._playwright.stop()
+    async def __aexit__(self, *_exc_info) -> None:
+        await self._browser.close()
+        await self._playwright.stop()
 
-    @property
-    def request_context(self):
-        return self._context.request
+    # scrape a playlist + headers for each video url concurrently, bounded by max_concurrent.
+    # a failure for one url is logged and returned as None rather than aborting the others.
+    async def fetch_playlists(self, video_urls: list[str], max_concurrent: int) -> list[ScrapeResult | None]:
+        semaphore = asyncio.Semaphore(max_concurrent)
 
-    def fetch_playlist(self, video_url: str) -> ScrapeResult:
-        page = self._context.new_page()
+        async def bounded_fetch(video_url: str) -> ScrapeResult | None:
+            async with semaphore:
+                try:
+                    return await self._fetch_one(video_url)
+                except Exception as e:
+                    print(f"[!] Failed to scrape {video_url}: {e}")
+                    return None
+
+        return await asyncio.gather(*(bounded_fetch(url) for url in video_urls))
+
+    async def _fetch_one(self, video_url: str) -> ScrapeResult:
+        page = await self._context.new_page()
         print(f"[+] Scraping playlist from {video_url} ...")
 
         playlist_text = None
         playlist_url = None
+        playlist_captured = asyncio.Event()
         request_headers = {}  # request url -> headers, for every request seen
 
-        def handle_response(response):
+        async def handle_response(response):
             nonlocal playlist_text, playlist_url
             if urlsplit(response.url).path.endswith(PLAYLIST_EXTENSION):
-                playlist_text = response.body().decode("utf-8")
+                playlist_text = (await response.body()).decode("utf-8")
                 playlist_url = response.url
                 print(f"[+] Captured playlist from {playlist_url}")
+                playlist_captured.set()
 
         def handle_request(request):
             request_headers[request.url] = request.headers
@@ -62,16 +76,18 @@ class VidkingScraper:
         page.on("response", handle_response)
         page.on("request", handle_request)
 
-        page.goto(video_url, wait_until="domcontentloaded")
-
         deadline = time.monotonic() + SEGMENT_WAIT_TIMEOUT_MS / 1000
-        while playlist_text is None and time.monotonic() < deadline:
-            page.wait_for_timeout(100)
+        await page.goto(video_url, wait_until="domcontentloaded")
+
+        try:
+            await asyncio.wait_for(playlist_captured.wait(), timeout=max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            pass
 
         segments = Playlist(playlist_text, playlist_url).segments if playlist_text else []
         if segments:
             try:
-                page.wait_for_function(
+                await page.wait_for_function(
                     """
                     (marker) => window.performance.getEntriesByType('resource')
                         .some(x => x.name.includes(marker))
@@ -82,8 +98,8 @@ class VidkingScraper:
             except PlaywrightTimeoutError:
                 pass
 
-        page.wait_for_timeout(SETTLE_TIMEOUT_MS)
-        page.close()
+        await page.wait_for_timeout(SETTLE_TIMEOUT_MS)
+        await page.close()
 
         if playlist_text is None:
             raise RuntimeError("No .m3u8 playlist was captured.")
