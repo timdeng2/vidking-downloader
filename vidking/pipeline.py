@@ -7,7 +7,8 @@ from .downloader import DownloadJob, SegmentDownloader
 from .playlist import Playlist
 from .scraper import VidkingScraper
 
-VIDKING_EMBED_URL = "https://www.vidking.net/embed/tv/{series_id}/{season}/{episode}"
+TV_EMBED_URL = "https://www.vidking.net/embed/tv/{series_id}/{season}/{episode}"
+MOVIE_EMBED_URL = "https://www.vidking.net/embed/movie/{movie_id}"
 OUTPUT_ROOT = Path("output")
 
 DEFAULT_MAX_CONCURRENT_EPISODES = 4
@@ -15,17 +16,35 @@ DEFAULT_MAX_CONCURRENT_SEGMENTS = 16
 
 
 class VidkingPipeline:
-    def __init__(self, series_id: str, season: str, episode: str, max_attempts: int = 5):
-        self.video_url = VIDKING_EMBED_URL.format(series_id=series_id, season=season, episode=episode)
+    def __init__(self, video_url: str, name: str, segments_dir: Path, output_path: Path, max_attempts: int = 5):
+        self.video_url = video_url
+        self.name = name
+        self.segments_dir = segments_dir
+        self.playlist_path = segments_dir / "playlist.m3u8"
+        self.output_path = output_path
+        self.max_attempts = max_attempts
 
+    @classmethod
+    def for_episode(cls, series_id: str, season: str, episode: str, max_attempts: int = 5) -> "VidkingPipeline":
         series_dir = OUTPUT_ROOT / str(series_id)
         episode_name = f"S{season}E{episode}"
+        return cls(
+            video_url=TV_EMBED_URL.format(series_id=series_id, season=season, episode=episode),
+            name=f"{series_id} {episode_name}",
+            segments_dir=series_dir / episode_name,
+            output_path=series_dir / f"{episode_name}.mp4",
+            max_attempts=max_attempts,
+        )
 
-        self.name = f"{series_id} {episode_name}"
-        self.segments_dir = series_dir / episode_name
-        self.playlist_path = self.segments_dir / "playlist.m3u8"
-        self.output_path = series_dir / f"{episode_name}.mp4"
-        self.max_attempts = max_attempts
+    @classmethod
+    def for_movie(cls, movie_id: str, max_attempts: int = 5) -> "VidkingPipeline":
+        return cls(
+            video_url=MOVIE_EMBED_URL.format(movie_id=movie_id),
+            name=f"movie {movie_id}",
+            segments_dir=OUTPUT_ROOT / str(movie_id),
+            output_path=OUTPUT_ROOT / f"{movie_id}.mp4",
+            max_attempts=max_attempts,
+        )
 
     # single-episode convenience wrapper around download_episodes
     async def download(self) -> bool:
