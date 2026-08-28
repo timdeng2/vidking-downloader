@@ -14,9 +14,12 @@ class VideoConcatenator:
     def concat(self, playlist: Playlist) -> Path:
         local_playlist = playlist.write_local(self._segments_dir, self._segments_dir / "local.m3u8")
 
+        # file formats are disguised, so ffmpeg should allow all extensions
         command = [
             "ffmpeg",
             "-allowed_extensions", "ALL",
+            "-allowed_segment_extensions", "ALL",
+            "-extension_picky", "0",
             "-i", str(local_playlist),
             "-c", "copy",
             "-y",

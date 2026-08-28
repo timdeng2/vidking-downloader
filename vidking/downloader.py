@@ -12,7 +12,7 @@ class SegmentDownloader:
         request_context,
         headers: dict,
         output_dir: Path,
-        timeout_ms: int = 60000,
+        timeout_ms: int = 5000,
         max_retries: int = 5,
         retry_delay: float = 2.0,
     ):

@@ -23,7 +23,6 @@ class VidkingPipeline:
         self.output_path = series_dir / f"{episode_name}.mp4"
         self.max_attempts = max_attempts
 
-    # downloads segments, concats, and returns True on success
     def download(self) -> bool:
         self.segments_dir.mkdir(parents=True, exist_ok=True)
 
