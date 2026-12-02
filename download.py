@@ -58,6 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
             "IDs are TMDB ids (e.g. 1399) or IMDb ids (e.g. tt0944947).\n"
             "Run 'python download.py tv -h' or 'python download.py movie -h' for per-command help.\n"
             "\n"
+            "Note that all current sources use TMDB, but vidsrc also enables IMDB ids"
             "examples:\n"
             "  python download.py tv [id] [season] [episode]\n"
             "  python download.py tv 1399 1 1\n"
