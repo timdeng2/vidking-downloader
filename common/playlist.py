@@ -18,9 +18,15 @@ MAX_FILENAME_BYTES = 200
 # name, which blows past the filesystem's filename length limit. Fall back to a
 # short, deterministic hash of the full url (so the same url always maps to the
 # same local file) whenever the url's own name isn't safely usable as one.
+#
+# a query string is also disqualifying, even when short: some proxies (vidnest's
+# ts-proxy among them) put every segment behind the *same* static path and encode
+# the actual distinguishing segment in the query (?url=...), so naming by path
+# alone silently collapses every segment in the playlist onto one local file.
 def _local_filename(url: str) -> str:
-    raw_name = Path(url.split("?", 1)[0]).name
-    if raw_name and len(raw_name.encode()) <= MAX_FILENAME_BYTES:
+    path_only, _, query = url.partition("?")
+    raw_name = Path(path_only).name
+    if raw_name and not query and len(raw_name.encode()) <= MAX_FILENAME_BYTES:
         return raw_name
 
     suffix = Path(raw_name).suffix
