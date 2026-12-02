@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import requests
 from playwright.async_api import async_playwright
 
+from common.browser import settle_header_tasks
 from common.master_playlist import MasterPlaylist
 
 PLAYLIST_MAGIC = "#EXTM3U"
@@ -118,8 +119,7 @@ class CinejoyScraper:
         except asyncio.TimeoutError:
             pass
 
-        if pending_header_tasks:
-            await asyncio.gather(*pending_header_tasks, return_exceptions=True)
+        await settle_header_tasks(pending_header_tasks)
 
         await page.close()
 

@@ -4,7 +4,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urlencode, urljoin
 
 # matches the URI attribute on tag lines that reference a fetchable resource,
 # e.g. #EXT-X-MAP:URI="init.mp4" or #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
@@ -12,6 +12,11 @@ URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
 
 # most filesystems cap a single path component at 255 bytes; stay well under that
 MAX_FILENAME_BYTES = 200
+
+# query params that authorize a request rather than identify the resource, and change on
+# every scrape (e.g. vidsrc's ?token=<jwt>). Left out when naming local files, so a re-run
+# with a fresh token still finds the segments it already downloaded.
+AUTH_QUERY_PARAMS = {"token"}
 
 
 # some CDNs put a long opaque token as the final path component instead of a short
@@ -25,12 +30,14 @@ MAX_FILENAME_BYTES = 200
 # alone silently collapses every segment in the playlist onto one local file.
 def _local_filename(url: str) -> str:
     path_only, _, query = url.partition("?")
+    query = urlencode([(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k not in AUTH_QUERY_PARAMS])
     raw_name = Path(path_only).name
     if raw_name and not query and len(raw_name.encode()) <= MAX_FILENAME_BYTES:
         return raw_name
 
     suffix = Path(raw_name).suffix
-    digest = hashlib.sha1(url.encode()).hexdigest()
+    identity = f"{path_only}?{query}" if query else path_only
+    digest = hashlib.sha1(identity.encode()).hexdigest()
     return f"{digest}{suffix}" if len(suffix) <= 10 else digest
 
 

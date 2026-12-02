@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from playwright.async_api import async_playwright
 
+from common.browser import settle_header_tasks
 from common.master_playlist import MasterPlaylist
-from common.playlist import Playlist
+from common.playlist import URI_ATTR_RE, Playlist
 
-PLAYLIST_EXTENSION = ".m3u8"
+PLAYLIST_MAGIC = "#EXTM3U"
+MASTER_PLAYLIST_TAG = "#EXT-X-STREAM-INF"
+SNIFF_RESOURCE_TYPES = ("xhr", "fetch")
 PLAYLIST_WAIT_TIMEOUT_MS = 30000
 MAX_SCRAPE_ATTEMPTS = 3
 SCRAPE_RETRY_DELAY = 2.0
@@ -22,6 +25,34 @@ SCRAPE_RETRY_DELAY = 2.0
 # domain, since those domains rotate.
 PLAY_BUTTON_SELECTOR = "#bigPlay, .jw-bigplay, [aria-label='Play' i]"
 PLAY_BUTTON_WAIT_MS = 10000
+
+
+# vidsrc's stream host authorizes every request with the ?token=... the master playlist was
+# fetched with, but the urls inside its playlists don't carry it: the player appends it to
+# each request itself (the host 403s without it). Do the same, so the variant and segment
+# urls work outside the browser.
+def _with_query(url: str, query: str) -> str:
+    if not query or urlsplit(url).query:
+        return url
+    return f"{url}?{query}"
+
+
+# resolve every uri in a playlist (segment lines and URI="..." attributes) to an absolute
+# url carrying `query`, so it no longer depends on base_url or the player to add the token
+def _authorize_playlist(raw_text: str, base_url: str, query: str) -> str:
+    def resolve(uri: str) -> str:
+        return _with_query(urljoin(base_url, uri), query)
+
+    lines = []
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            lines.append(line)
+        elif stripped.startswith("#"):
+            lines.append(URI_ATTR_RE.sub(lambda m: f'URI="{resolve(m.group(1))}"', stripped))
+        else:
+            lines.append(resolve(stripped))
+    return "\n".join(lines) + "\n"
 
 
 @dataclass
@@ -97,12 +128,21 @@ class VidsrcScraper:
         request_headers = {}  # request url -> headers, for every request seen
         pending_header_tasks = []
 
+        # only the master matters here: it's the first playlist the page requests, and it
+        # carries the auth token needed to fetch whichever quality index we pick ourselves.
+        # vidsrc's stream host serves it with no .m3u8 extension (/pl/<id>?token=...) and as
+        # text/plain, so neither can be matched on; sniff xhr/fetch bodies for the m3u8 magic
+        # instead. It's requested before any segments, so only a few small responses get read.
         async def handle_response(response):
             nonlocal playlist_text, playlist_url
-            # only the master matters here: it's the first .m3u8 the page requests, and it
-            # carries the auth token needed to fetch whichever quality index we pick ourselves
-            if playlist_text is None and urlsplit(response.url).path.endswith(PLAYLIST_EXTENSION):
-                playlist_text = (await response.body()).decode("utf-8")
+            if playlist_text is not None or response.request.resource_type not in SNIFF_RESOURCE_TYPES:
+                return
+            try:
+                text = (await response.body()).decode("utf-8")
+            except Exception:
+                return
+            if playlist_text is None and text.startswith(PLAYLIST_MAGIC) and MASTER_PLAYLIST_TAG in text:
+                playlist_text = text
                 playlist_url = response.url
                 print(f"[+] Captured master playlist from {playlist_url}")
                 playlist_captured.set()
@@ -135,13 +175,12 @@ class VidsrcScraper:
         except asyncio.TimeoutError:
             pass
 
-        if pending_header_tasks:
-            await asyncio.gather(*pending_header_tasks, return_exceptions=True)
+        await settle_header_tasks(pending_header_tasks)
 
         await page.close()
 
         if playlist_text is None:
-            raise RuntimeError("No .m3u8 playlist was captured.")
+            raise RuntimeError("No playlist was captured.")
 
         master = MasterPlaylist(playlist_text, playlist_url)
         if not master.variants:
@@ -153,11 +192,17 @@ class VidsrcScraper:
         headers.pop("content-length", None)
         headers.pop("host", None)
 
-        # the variant urls already carry their own auth token, so a plain request (reusing
-        # the master request's headers) is enough to fetch the real index playlist
+        # with the master's token appended (see _with_query), a plain request reusing the
+        # master request's headers is enough to fetch the real index playlist
+        token_query = urlsplit(playlist_url).query
         variant = master.best()
+        variant_url = _with_query(variant.url, token_query)
         print(f"[+] Resolving best variant ({variant.resolution or variant.bandwidth}) -> {variant.url}")
-        response = await asyncio.to_thread(requests.get, variant.url, headers=headers, timeout=30)
+        response = await asyncio.to_thread(requests.get, variant_url, headers=headers, timeout=30)
         response.raise_for_status()
 
-        return ScrapeResult(playlist_text=response.text, playlist_url=variant.url, headers=headers)
+        return ScrapeResult(
+            playlist_text=_authorize_playlist(response.text, variant_url, token_query),
+            playlist_url=variant_url,
+            headers=headers,
+        )
